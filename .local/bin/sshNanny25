@@ -1,1 +1,7 @@
-ssh nanny25
+#!/usr/bin/env zsh
+# SSH to nanny25
+# BETTER: add to ~/.ssh/config:
+#   Host nanny25
+#     HostName nanny25
+#     User cathere
+exec ssh nanny25
