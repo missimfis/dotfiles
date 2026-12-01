@@ -5,8 +5,9 @@ alias zsh-update-plugins="find "$ZDOTDIR/plugins" -type d -exec test -e '{}/.git
 alias nvimrc='nvim ~/.config/nvim/'
 
 alias history='history 1 -1'
-# Remarkable
-alias remarkable_ssh='ssh remarkable'
+# Remarkable (device-specific): configure host/user in ~/.ssh/config, e.g. Host remarkable
+# Optionally set REMARKABLE_SSH_TARGET to override the SSH target alias/host.
+alias remarkable_ssh='ssh "${REMARKABLE_SSH_TARGET:-remarkable}"'
 alias restream='restream -p'
 
 # Colorize grep output (good for log files)

@@ -1,13 +1,248 @@
 #!/usr/bin/env zsh
+# -----------------------------------------------------------------------------
+# mntPhone - mount/unmount an Android phone's storage over MTP
+#
+# Defaults to ~/phone. Set PHONE_MOUNT to change it, or PHONE_DEVICE=N to
+# preselect one of several connected MTP devices.
+# -----------------------------------------------------------------------------
 set -euo pipefail
+IFS=$'\n\t'
 
-MOUNT_POINT="${HOME}/phone"
+MOUNT_POINT="${PHONE_MOUNT:-$HOME/phone}"
+DEVICE_INDEX="${PHONE_DEVICE:-}"
+ACTION="toggle"
 
-if mountpoint -q "$MOUNT_POINT" 2>/dev/null; then
-    fusermount -u "$MOUNT_POINT" && echo "Unmounted $MOUNT_POINT"
-    rmdir "$MOUNT_POINT" 2>/dev/null || true
-else
+log() { printf '[%s] %s\n' "$(date '+%H:%M')" "$*"; }
+warn() { log "WARN: $*"; }
+die() {
+    log "ERROR: $*" >&2
+    exit 1
+}
+
+need() {
+    command -v "$1" >/dev/null 2>&1 || die "Missing dependency '$1'${2:+ - $2}"
+}
+
+usage() {
+    cat <<'EOF'
+mntPhone - mount/unmount Android MTP storage
+
+Usage:
+  mntPhone                    Toggle the mount at ~/phone
+  mntPhone --mount            Mount the phone
+  mntPhone --umount           Unmount the phone
+  mntPhone --list             List connected MTP devices
+  mntPhone --status           Show mount and device status
+
+Options:
+  -d, --device N              Mount MTP device N (see --list)
+  -p, --mountpoint DIR        Use DIR instead of ~/phone
+  -h, --help                  Show this help
+
+Environment:
+  PHONE_MOUNT                 Default mount point (~/phone)
+  PHONE_DEVICE                Default device number for multiple phones
+
+Troubleshooting:
+  * Unlock the phone and select "File transfer" / "MTP" on its USB prompt.
+  * Close file managers or terminals that are using the mount before unmounting.
+  * If a phone was auto-mounted by gvfs, unmount it first: gio mount -u mtp://...
+  * simple-mtpfs is required: paru -S simple-mtpfs
+EOF
+}
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -m|--mount)
+                ACTION=mount
+                shift
+                ;;
+            -u|--umount|--unmount)
+                ACTION=umount
+                shift
+                ;;
+            -l|--list)
+                ACTION=list
+                shift
+                ;;
+            -s|--status)
+                ACTION=status
+                shift
+                ;;
+            -d|--device)
+                [[ $# -ge 2 ]] || die "Option $1 requires a device number"
+                DEVICE_INDEX=$2
+                shift 2
+                ;;
+            -p|--mountpoint)
+                [[ $# -ge 2 ]] || die "Option $1 requires a path"
+                MOUNT_POINT=$2
+                shift 2
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                die "Unknown option: $1 (try 'mntPhone --help')"
+                ;;
+        esac
+    done
+}
+
+require_mtp() {
+    need simple-mtpfs "paru -S simple-mtpfs"
+}
+
+is_mounted() {
+    if command -v mountpoint >/dev/null 2>&1; then
+        mountpoint -q "$MOUNT_POINT"
+    else
+        awk -v mp="$MOUNT_POINT" '$2 == mp { found = 1 } END { exit !found }' /proc/mounts
+    fi
+}
+
+mtp_listing() {
+    simple-mtpfs --list-devices 2>&1
+}
+
+device_lines() {
+    print -r -- "$1" | grep -E '^[[:space:]]*[0-9]+:' || true
+}
+
+fuse_helper() {
+    local bin major=""
+    bin=$(command -v simple-mtpfs 2>/dev/null) || true
+    if [[ -n $bin ]] && command -v ldd >/dev/null 2>&1; then
+        if ldd "$bin" 2>/dev/null | grep -q 'libfuse3'; then
+            major=3
+        elif ldd "$bin" 2>/dev/null | grep -q 'libfuse\.so\.2'; then
+            major=2
+        fi
+    fi
+
+    if [[ $major == 2 ]] && command -v fusermount >/dev/null 2>&1; then
+        print -r -- fusermount
+    elif [[ $major == 3 ]] && command -v fusermount3 >/dev/null 2>&1; then
+        print -r -- fusermount3
+    elif command -v fusermount3 >/dev/null 2>&1; then
+        print -r -- fusermount3
+    elif command -v fusermount >/dev/null 2>&1; then
+        print -r -- fusermount
+    else
+        return 1
+    fi
+}
+
+do_list() {
+    require_mtp
+    local listing
+    if ! listing=$(mtp_listing); then
+        print -r -- "$listing"
+        die "No MTP device found. Unlock the phone, choose 'File transfer (MTP)', and check the USB cable."
+    fi
+    if [[ -z $(device_lines "$listing") ]]; then
+        print -r -- "$listing"
+        die "No MTP device found. Unlock the phone, choose 'File transfer (MTP)', and check the USB cable."
+    fi
+    print -r -- "$listing"
+}
+
+do_mount() {
+    require_mtp
+
+    if is_mounted; then
+        log "Already mounted at $MOUNT_POINT"
+        return 0
+    fi
+
+    local listing lines count index
+    if ! listing=$(mtp_listing); then
+        print -r -- "$listing"
+        die "No MTP device found. Unlock the phone, choose 'File transfer (MTP)', and check the USB cable."
+    fi
+    lines=$(device_lines "$listing")
+    count=$(print -r -- "$lines" | awk 'NF { n++ } END { print n+0 }')
+    if (( count == 0 )); then
+        print -r -- "$listing"
+        die "No MTP device found. Unlock the phone, choose 'File transfer (MTP)', and check the USB cable."
+    fi
+
+    index=$DEVICE_INDEX
+    if [[ -z $index ]]; then
+        if (( count > 1 )); then
+            print -r -- "$listing" >&2
+            die "Multiple MTP devices found. Pick one with --device N or PHONE_DEVICE=N."
+        fi
+        index=1
+    fi
+    [[ $index =~ ^[0-9]+$ ]] || die "Device number must be an integer (got '$index')."
+    (( index >= 1 && index <= count )) ||
+        die "Device number $index is out of range (1-$count)."
+
     mkdir -p "$MOUNT_POINT"
-    simple-mtpfs "$MOUNT_POINT" -o enable-move
-    echo "Mounted at $MOUNT_POINT"
-fi
+    log "Mounting MTP device $index at $MOUNT_POINT..."
+    if ! simple-mtpfs --device "$index" -o enable-move "$MOUNT_POINT"; then
+        die "Mount failed. Close file managers using the phone, reconnect the cable, and try again."
+    fi
+    if ! is_mounted; then
+        die "simple-mtpfs exited, but $MOUNT_POINT is not mounted."
+    fi
+    log "Mounted at $MOUNT_POINT (unmount with: mntPhone --umount)"
+}
+
+do_umount() {
+    need timeout "install coreutils"
+    if ! is_mounted; then
+        log "$MOUNT_POINT is not mounted."
+        return 0
+    fi
+
+    local fusermount_cmd=""
+    fusermount_cmd=$(fuse_helper) ||
+        die "Neither fusermount3 nor fusermount is installed (install fuse3 or fuse2)."
+
+    log "Unmounting $MOUNT_POINT..."
+    if ! timeout 15 "$fusermount_cmd" -u "$MOUNT_POINT"; then
+        warn "Normal unmount failed (a file may still be open); trying a lazy unmount."
+        timeout 15 "$fusermount_cmd" -uz "$MOUNT_POINT" ||
+            die "Could not unmount $MOUNT_POINT."
+    fi
+    if is_mounted; then
+        die "$MOUNT_POINT is still mounted."
+    fi
+    log "Unmounted $MOUNT_POINT."
+}
+
+do_status() {
+    log "Mount point: $MOUNT_POINT"
+    if is_mounted; then
+        log "Status: mounted"
+    else
+        log "Status: not mounted"
+    fi
+
+    if command -v simple-mtpfs >/dev/null 2>&1; then
+        log "MTP devices:"
+        mtp_listing || true
+    else
+        warn "simple-mtpfs is not installed (paru -S simple-mtpfs)"
+    fi
+}
+
+parse_args "$@"
+
+case $ACTION in
+    mount) do_mount ;;
+    umount) do_umount ;;
+    list) do_list ;;
+    status) do_status ;;
+    toggle)
+        if is_mounted; then
+            do_umount
+        else
+            do_mount
+        fi
+        ;;
+esac

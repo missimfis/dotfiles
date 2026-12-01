@@ -1,5 +1,13 @@
 #!/usr/bin/env zsh
 set -euo pipefail
 
-cd ~/Dokumente/code/djangoprojekte/ || exit
-rsync -av nanny25:djangoprojekte/mysite/ ~/Dokumente/code/djangoprojekte/mysite/
+# Environment-specific sync helper. Configure locally (do not commit secrets/hosts):
+#   NANNY25_REMOTE        SSH target/alias or user@host (default: nanny25)
+#   NANNY25_LOCAL_BASE    Local project base directory
+#   NANNY25_REMOTE_BASE   Remote project base directory
+remote="${NANNY25_REMOTE:-nanny25}"
+local_base="${NANNY25_LOCAL_BASE:-$HOME/Dokumente/code/djangoprojekte/mysite}"
+remote_base="${NANNY25_REMOTE_BASE:-djangoprojekte/mysite}"
+
+mkdir -p "$local_base"
+rsync -av "${remote}:${remote_base}/" "${local_base}/"

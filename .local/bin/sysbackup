@@ -5,17 +5,31 @@ IFS=$'\n\t'
 log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M')" "$*"; }
 die() { log "ERROR: $*"; exit 1; }
 
-REPO_PATH="${HOME}/extData/backup/borg"
-SRC_DIRS=( "${HOME}/.config" "${HOME}/.local" "${HOME}/.zshrc" "${HOME}/.tmux.conf" "${HOME}/.gitconfig" )
-EXCLUDE_FILE="${HOME}/.config/backup/excludes"
+# Machine-specific backup configuration. Override locally (do not commit secrets/hosts/paths):
+#   BORG_REPO_PATH   Borg repository path
+#   BORG_SOURCE_DIRS Space-separated source paths (defaults to common dotfiles)
+REPO_PATH="${BORG_REPO_PATH:-${HOME}/extData/backup/borg}"
+if [[ -n "${BORG_SOURCE_DIRS:-}" ]]; then
+    SRC_DIRS=( ${(z)BORG_SOURCE_DIRS} )
+else
+    SRC_DIRS=( "${HOME}/.config" "${HOME}/.local" "${HOME}/.zshrc" "${HOME}/.tmux.conf" "${HOME}/.gitconfig" )
+fi
+EXCLUDE_FILE="${XDG_CONFIG_HOME:-${HOME}/.config}/backup/excludes"
 
 LOCKFILE="${XDG_RUNTIME_DIR:-/tmp}/${USER}-backup.lock"
 
+# Refuse to start if another live run owns the lock; clear stale locks only.
+if [[ -e "$LOCKFILE" ]]; then
+    other_pid="$(cat "$LOCKFILE" 2>/dev/null || true)"
+    if [[ -n "$other_pid" ]] && kill -0 "$other_pid" 2>/dev/null; then
+        die "Backup already running (pid ${other_pid}, ${LOCKFILE})"
+    fi
+    log "WARN: Removing stale lock (${LOCKFILE})"
+    rm -f "$LOCKFILE"
+fi
+printf '%s\n' "$$" > "$LOCKFILE"
 cleanup() { rm -f "$LOCKFILE"; }
 trap cleanup EXIT
-
-[[ -e "$LOCKFILE" ]] && die "Backup already running (${LOCKFILE})"
-touch "$LOCKFILE"
 
 mkdir -p "$REPO_PATH"
 mkdir -p "$(dirname "$EXCLUDE_FILE")"
@@ -34,12 +48,12 @@ node_modules
 EOF
 
 init_repo() {
+    # Never create an unencrypted repo. repokey encrypts the repo key with
+    # BORG_PASSPHRASE (stored in the repo); the passphrase is mandatory.
     if [[ -z "${BORG_PASSPHRASE:-}" ]]; then
-        log "BORG_PASSPHRASE not set - using repokey mode"
-        borg init --encryption=repokey "$REPO_PATH"
-    else
-        borg init --encryption=authenticated "$REPO_PATH"
+        die "BORG_PASSPHRASE must be set to initialise an encrypted Borg repo"
     fi
+    borg init --encryption=repokey-blake2 "$REPO_PATH"
 }
 
 if ! borg list "$REPO_PATH" &>/dev/null; then

@@ -3,28 +3,33 @@ set -euo pipefail
 IFS=$'\n\t'
 
 log() { printf '[%s] %s\n' "$(date '+%H:%M')" "$*"; }
+warn() { log "WARN: $*"; }
 die() { log "ERROR: $*"; exit 1; }
 
-log "Syncing package databases..."
-paru -Sy --noconfirm || die "Failed to sync repos"
-
-log "Upgrading official packages..."
+log "Refreshing databases and upgrading packages..."
+# Use a single full upgrade to avoid partial-sync issues (never paru -Sy alone).
 paru -Syu || die "System upgrade failed"
 
 if command -v cargo >/dev/null 2>&1; then
     if command -v cargo-install-update >/dev/null 2>&1; then
-        log "Updating cargo binaries..."
-        cargo install-update --all 2>/dev/null || log "Cargo update failed (non-critical)"
+        log "Updating cargo-installed binaries..."
+        if ! cargo install-update --all; then
+            warn "Cargo binary update failed (review output above)"
+        fi
     else
-        log "Skipping cargo update (cargo-install-update not installed)"
+        log "Skipping cargo binary updates (cargo-install-update not installed)"
     fi
 fi
 
 if command -v freshclam >/dev/null 2>&1; then
     if [[ -w /var/lib/clamav ]]; then
-        log "Updating clamav signatures..."
-        sudo freshclam 2>/dev/null || log "ClamAV update failed (non-critical)"
+        log "Updating ClamAV signatures..."
+        if ! sudo freshclam; then
+            warn "ClamAV signature update failed (security-sensitive; investigate)"
+        fi
+    else
+        log "Skipping ClamAV signature update (no write access to /var/lib/clamav)"
     fi
 fi
 
-log "System update complete!"
+log "System update complete."

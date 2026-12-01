@@ -1,0 +1,838 @@
+#!/usr/bin/env zsh
+# -----------------------------------------------------------------------------
+# lineageos - download, clean-install and sideload updates for LineageOS
+#
+# Supports fastboot-based devices (Pixel, Fairphone, most Sony/Motorola, ...).
+# Samsung devices use Odin/heimdall and are NOT handled by this script.
+#
+# Always read the official guide for your exact device before flashing:
+#   https://wiki.lineageos.org/devices/<codename>/install/
+# -----------------------------------------------------------------------------
+set -euo pipefail
+IFS=$'\n\t'
+
+readonly API="https://download.lineageos.org/api/v2"
+readonly WIKI="https://wiki.lineageos.org/devices"
+readonly CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/lineageos"
+
+DEVICE=""
+BUILD_VERSION=""
+TARGET_DIR=""
+ASSUME_YES=0
+FORCE=0
+DOWNLOAD_ONLY=0
+ZIP_FILE=""
+POSITIONAL=()
+ADB_ARGS=(adb)
+
+log() { printf '[%s] %s\n' "$(date '+%H:%M')" "$*"; }
+warn() { log "WARN: $*"; }
+die() {
+    log "ERROR: $*" >&2
+    exit 1
+}
+
+need() {
+    command -v "$1" >/dev/null 2>&1 || die "Missing dependency '$1'${2:+ - $2}"
+}
+
+confirm() {
+    (( ASSUME_YES )) && return 0
+    local answer
+    printf '%s [y/N] ' "$1"
+    if ! read -r answer; then
+        printf '\n'
+        return 1
+    fi
+    [[ ${answer:l} == y || ${answer:l} == yes ]]
+}
+
+usage() {
+    cat <<'EOF'
+lineageos - download, install and update LineageOS from Linux
+
+Usage:
+  lineageos status [codename]         Show connected device and latest build
+  lineageos download [codename]       Download the latest build (no flashing)
+  lineageos install [codename]        Guided clean install (wipes the device)
+  lineageos update [zip]              Sideload the latest (or a local) update
+  lineageos help                      Show this help
+
+Options:
+  -d, --device CODENAME   Device codename (e.g. lynx). Auto-detected if omitted.
+  -b, --build VERSION     LineageOS branch (e.g. 24.0). Defaults to latest,
+                          or to the installed branch for "update".
+      --dir DIR           Download directory (default: cache, see below).
+  -y, --yes               Do not ask for confirmation.
+  -f, --force             Update even when the installed build is current.
+      --zip FILE          Local update zip for "update".
+  -h, --help              Show this help.
+
+Downloads are cached in:
+  ${XDG_CACHE_HOME:-$HOME/.cache}/lineageos/<codename>/<build-date>/
+
+Notes:
+  * A clean install needs an unlocked bootloader and the stock firmware
+    version required by the LineageOS wiki for your device.
+  * Updates use ADB sideload. The built-in LineageOS Updater is easier and
+    keeps add-ons (GApps/microG) on A/B devices; use it when possible.
+  * Some devices need `fastboot reboot recovery`; others require selecting
+    "Recovery" with the volume/power buttons. The script prints instructions.
+  * With multiple ADB devices connected, set ANDROID_SERIAL=<serial>.
+EOF
+}
+
+parse_args() {
+    POSITIONAL=()
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -d|--device)
+                [[ $# -ge 2 ]] || die "Option $1 requires a codename"
+                DEVICE=$2
+                shift 2
+                ;;
+            -b|--build|--version)
+                [[ $# -ge 2 ]] || die "Option $1 requires a version"
+                BUILD_VERSION=$2
+                shift 2
+                ;;
+            --dir)
+                [[ $# -ge 2 ]] || die "Option --dir requires a path"
+                TARGET_DIR=$2
+                shift 2
+                ;;
+            -y|--yes)
+                ASSUME_YES=1
+                shift
+                ;;
+            -f|--force)
+                FORCE=1
+                shift
+                ;;
+            --zip)
+                [[ $# -ge 2 ]] || die "Option --zip requires a file"
+                ZIP_FILE=$2
+                shift 2
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            --)
+                shift
+                while [[ $# -gt 0 ]]; do
+                    POSITIONAL+=("$1")
+                    shift
+                done
+                ;;
+            -*)
+                die "Unknown option: $1 (try 'lineageos help')"
+                ;;
+            *)
+                POSITIONAL+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    if [[ -n $DEVICE ]]; then
+        DEVICE=${DEVICE:l}
+    fi
+}
+
+human_size() {
+    awk -v b="${1:-0}" 'BEGIN {
+        split("B KiB MiB GiB TiB", u, " ")
+        i = 1
+        while (b >= 1024 && i < 5) { b /= 1024; i++ }
+        printf (i == 1 ? "%d %s" : "%.1f %s"), b, u[i]
+    }'
+}
+
+sha256_of() {
+    sha256sum "$1" | awk '{print $1}'
+}
+
+init_adb_args() {
+    ADB_ARGS=(adb)
+    if [[ -n ${ANDROID_SERIAL:-} ]]; then
+        ADB_ARGS+=(-s "$ANDROID_SERIAL")
+    else
+        ADB_ARGS+=(-d)
+    fi
+}
+
+adb_cmd() {
+    "${ADB_ARGS[@]}" "$@"
+}
+
+adb_state() {
+    init_adb_args
+    "${ADB_ARGS[@]}" get-state 2>/dev/null | tr -d '\r' || true
+}
+
+ensure_adb() {
+    need adb "install android-tools"
+    init_adb_args
+    if [[ -n ${ANDROID_SERIAL:-} ]]; then
+        adb_cmd get-state >/dev/null 2>&1 ||
+            die "No ADB device with serial '$ANDROID_SERIAL'."
+        return 0
+    fi
+
+    local out count
+    out=$(adb devices | awk 'NR > 1 && NF')
+    if [[ -z $out ]]; then
+        die "No ADB device found. Connect the phone, enable USB debugging, and accept the authorization prompt."
+    fi
+    if print -r -- "$out" | grep -q 'no permissions'; then
+        die "ADB has no permission to access the phone. Install android-udev (sudo pacman -S android-udev) and reconnect."
+    fi
+    if print -r -- "$out" | grep -q 'unauthorized'; then
+        die "ADB device is unauthorized. Unlock the phone and accept the 'Allow USB debugging' prompt."
+    fi
+    if print -r -- "$out" | grep -q 'offline'; then
+        die "ADB device is offline. Reconnect the USB cable or restart the ADB server (adb kill-server)."
+    fi
+    count=$(print -r -- "$out" | awk 'NF { n++ } END { print n+0 }')
+    (( count == 1 )) ||
+        die "Expected exactly one ADB device, found $count. Disconnect the others or set ANDROID_SERIAL."
+}
+
+fastboot_count() {
+    fastboot devices 2>/dev/null | awk 'NF { n++ } END { print n+0 }'
+}
+
+fastboot_getvar() {
+    fastboot getvar "$1" 2>&1 | tr -d '\r' |
+        awk -v key="$1" 'index($0, key ":") == 1 {
+            sub("^[^:]*:[ ]*", ""); print; exit
+        }'
+}
+
+wait_for_fastboot() {
+    local i
+    for i in {1..120}; do
+        if (( $(fastboot_count) == 1 )); then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+enter_fastboot() {
+    need fastboot "install android-tools"
+    local count
+    count=$(fastboot_count)
+    if (( count == 1 )); then
+        return 0
+    fi
+    (( count == 0 )) ||
+        die "Multiple devices are in fastboot mode. Connect only the target phone."
+
+    ensure_adb
+    log "Rebooting into the bootloader..."
+    adb_cmd reboot bootloader || die "Could not reboot into the bootloader."
+    wait_for_fastboot ||
+        die "Timed out waiting for fastboot. Hold Volume Down + Power to enter the bootloader, then retry."
+}
+
+detect_device() {
+    local state
+    state=$(adb_state)
+    if [[ $state == device ]]; then
+        ensure_adb
+        adb_cmd shell getprop ro.product.device 2>/dev/null | tr -d '\r'
+    elif (( $(fastboot_count) == 1 )); then
+        fastboot_getvar product
+    fi
+}
+
+fetch_build() {
+    local device=$1 version=${2:-}
+    local builds
+    builds=$(curl -fsSL "$API/devices/$device/builds" 2>/dev/null) || return 1
+    if [[ -n $version ]]; then
+        print -r -- "$builds" |
+            jq -c --arg v "$version" '[.[] | select(.version == $v)] | sort_by(.datetime) | last // empty'
+    else
+        print -r -- "$builds" |
+            jq -c 'sort_by(.datetime) | last // empty'
+    fi
+}
+
+build_field() {
+    local build=$1 filename=$2 field=$3
+    print -r -- "$build" |
+        jq -r --arg f "$filename" --arg field "$field" \
+            'first(.files[] | select(.filename == $f) | .[$field]) // empty'
+}
+
+build_has_file() {
+    local build=$1 filename=$2
+    print -r -- "$build" |
+        jq -e --arg f "$filename" 'any(.files[]; .filename == $f)' >/dev/null
+}
+
+download_file() {
+    local url=$1 dest=$2 size=${3:-0} sha=${4:-}
+    local dir=${dest:h}
+
+    mkdir -p "$dir"
+
+    if [[ -f $dest ]]; then
+        if [[ -n $sha ]]; then
+            if [[ $(sha256_of "$dest") == "$sha" ]]; then
+                log "Using cached ${dest:t}"
+                return 0
+            fi
+            warn "Cached ${dest:t} has a bad checksum; downloading it again."
+        elif (( size > 0 )); then
+            if [[ $(stat -c %s "$dest") -eq $size ]]; then
+                log "Using cached ${dest:t}"
+                return 0
+            fi
+            warn "Cached ${dest:t} has the wrong size; downloading it again."
+        else
+            log "Using existing ${dest:t}"
+            return 0
+        fi
+    fi
+
+    if (( size > 0 )); then
+        log "Downloading ${dest:t} ($(human_size "$size"))..."
+    else
+        log "Downloading ${dest:t}..."
+    fi
+
+    if ! curl -fL --retry 3 --retry-delay 2 --progress-bar \
+        -o "$dest.part" "$url"; then
+        rm -f "$dest.part"
+        die "Download failed: $url"
+    fi
+    mv -f "$dest.part" "$dest"
+
+    if [[ -n $sha ]]; then
+        if [[ $(sha256_of "$dest") != "$sha" ]]; then
+            rm -f "$dest"
+            die "SHA-256 mismatch for ${dest:t}; the download is corrupt or tampered with."
+        fi
+    elif (( size > 0 )) && [[ $(stat -c %s "$dest") -ne $size ]]; then
+        rm -f "$dest"
+        die "Size mismatch for ${dest:t}."
+    fi
+}
+
+download_build_file() {
+    local build=$1 filename=$2 dir=$3
+    local url sha size
+    url=$(build_field "$build" "$filename" url)
+    sha=$(build_field "$build" "$filename" sha256)
+    size=$(build_field "$build" "$filename" size)
+    [[ -n $url ]] || die "Build does not contain $filename"
+    download_file "$url" "$dir/$filename" "${size:-0}" "$sha"
+}
+
+sideload_zip() {
+    local zip=$1 out rc logfile
+    need mktemp "install coreutils"
+
+    logfile=$(mktemp) || die "Could not create a temporary log file."
+    log "Sideloading ${zip:t}..."
+    set +e
+    adb_cmd sideload "$zip" 2>&1 | tee "$logfile"
+    rc=${pipestatus[1]}
+    set -e
+    out=$(<"$logfile")
+    rm -f "$logfile"
+
+    if (( rc != 0 )) &&
+        [[ $out != *"failed to read command: Success"* &&
+            $out != *"failed to read command: No error"* &&
+            $out != *"failed to read command: Undefined error: 0"* ]]; then
+        die "Sideload failed (exit $rc). Check the phone screen for the actual error."
+    fi
+    if [[ $out != *"Total xfer: 1."* && $out != *"100%"* ]]; then
+        warn "Sideload finished without the usual 100% confirmation; verify the result on the phone."
+    fi
+    log "Sideload complete."
+}
+
+wait_for_sideload() {
+    local seconds=${1:-1800}
+    log "Waiting for the phone to enter sideload mode..."
+    if ! timeout "$seconds" "${ADB_ARGS[@]}" wait-for-sideload; then
+        die "Timed out waiting for sideload mode. On the phone choose: Apply update -> Apply from ADB."
+    fi
+}
+
+ensure_unlocked() {
+    local unlocked
+    unlocked=$(fastboot_getvar unlocked)
+    if [[ $unlocked == yes ]]; then
+        return 0
+    fi
+    if [[ -z $unlocked ]]; then
+        confirm "Could not read the bootloader state. Is the bootloader already unlocked?" ||
+            die "Aborted. Unlock the bootloader first."
+        return 0
+    fi
+
+    warn "The bootloader is locked."
+    cat <<EOF
+
+Unlock it once before installing LineageOS:
+  1. Settings -> About phone -> tap "Build number" 7 times
+  2. Settings -> System -> Developer options
+     -> enable "OEM unlocking" and "USB debugging"
+  3. Connect USB, then run:  fastboot flashing unlock
+  4. Confirm on the phone (this wipes all data), then re-run this script.
+
+Official guide: $WIKI/${DEVICE}/install/
+EOF
+    die "Unlock the bootloader first."
+}
+
+cmd_status() {
+    need curl
+    need jq
+
+    local device=$DEVICE
+    local state
+    state=$(adb_state)
+
+    if [[ -z $device && $state == device ]]; then
+        device=$(detect_device || true)
+    fi
+    if [[ -z $device ]] && (( $(fastboot_count) == 1 )); then
+        device=$(fastboot_getvar product)
+    fi
+    if [[ -z $device ]]; then
+        log "No device detected (ADB state: ${state:-none}). Pass a codename, e.g. 'lineageos status lynx'."
+        return 0
+    fi
+
+    log "Device codename: $device"
+
+    local info
+    if ! info=$(curl -fsSL "$API/devices/$device" 2>/dev/null); then
+        warn "'$device' is not an officially supported LineageOS device (or the API is unreachable)."
+        return 1
+    fi
+
+    local name versions default_version
+    name=$(print -r -- "$info" | jq -r '.name')
+    versions=$(print -r -- "$info" | jq -r '.versions | join(", ")')
+    default_version=$(print -r -- "$info" | jq -r '.versions[0]')
+    log "Model: $name"
+    log "Available branches: $versions"
+
+    if [[ $state == device ]]; then
+        local installed android patch
+        installed=$(adb_cmd shell getprop ro.lineage.version 2>/dev/null | tr -d '\r')
+        android=$(adb_cmd shell getprop ro.build.version.release 2>/dev/null | tr -d '\r')
+        patch=$(adb_cmd shell getprop ro.build.version.security_patch 2>/dev/null | tr -d '\r')
+        log "Installed: ${installed:-unknown LineageOS build}"
+        log "Android: ${android:-unknown} (security patch: ${patch:-unknown})"
+    elif (( $(fastboot_count) == 1 )); then
+        log "Bootloader: $(fastboot_getvar unlocked | sed 's/^yes$/unlocked/; s/^no$/locked/')"
+    else
+        log "ADB state: ${state:-not connected}"
+    fi
+
+    local version build
+    version=${BUILD_VERSION:-$default_version}
+    build=$(fetch_build "$device" "$version") ||
+        die "Could not fetch builds for $device."
+    [[ -n $build && $build != null ]] ||
+        die "No $version build found for $device (available: $versions)."
+
+    local date zip_name zip_size
+    date=$(print -r -- "$build" | jq -r '.date')
+    zip_name=$(print -r -- "$build" |
+        jq -r 'first(.files[] | select(.filename | test("^lineage-.*-signed\\.zip$")) | .filename) // empty')
+    zip_size=$(print -r -- "$build" |
+        jq -r 'first(.files[] | select(.filename | test("^lineage-.*-signed\\.zip$")) | .size) // 0')
+
+    log "Latest $version: $date ($zip_name, $(human_size "$zip_size"))"
+
+    if [[ $state == device ]]; then
+        local installed_date
+        installed_date=$(print -r -- "${installed:-}" | grep -oE '[0-9]{8}' | head -1 || true)
+        if [[ -n $installed_date && $installed_date == ${date//-/} ]]; then
+            log "Status: up to date."
+        elif [[ -n $installed_date && $installed_date > ${date//-/} ]]; then
+            log "Status: the installed build is newer than the latest official build."
+        elif [[ -n $installed_date ]]; then
+            log "Status: update available ($installed_date -> ${date//-/})."
+        else
+            log "Status: could not determine the installed build date."
+        fi
+    fi
+}
+
+cmd_install() {
+    need curl
+    need jq
+    need sha256sum
+    if (( ! DOWNLOAD_ONLY )); then
+        need adb "install android-tools"
+        need fastboot "install android-tools"
+        need timeout "install coreutils"
+    fi
+
+    local device=$DEVICE
+    if [[ -z $device ]]; then
+        if (( DOWNLOAD_ONLY )); then
+            die "Specify the device codename: lineageos download <codename>"
+        fi
+        device=$(detect_device || true)
+    fi
+    [[ -n $device ]] ||
+        die "No device detected. Pass the codename explicitly: lineageos install <codename> (if the phone is booted, enable USB debugging and accept the prompt)"
+
+    local info
+    info=$(curl -fsSL "$API/devices/$device" 2>/dev/null) ||
+        die "Device '$device' is not officially supported by LineageOS (or the API is unreachable)."
+    local name oem versions default_version
+    name=$(print -r -- "$info" | jq -r '.name')
+    oem=$(print -r -- "$info" | jq -r '.oem // empty')
+    versions=$(print -r -- "$info" | jq -r '.versions | join(", ")')
+    default_version=$(print -r -- "$info" | jq -r '.versions[0]')
+    [[ -n $BUILD_VERSION ]] || BUILD_VERSION=$default_version
+
+    if (( ! DOWNLOAD_ONLY )) && [[ $oem == Samsung ]]; then
+        die "LineageOS on Samsung devices requires Odin/heimdall; this script only supports fastboot devices."
+    fi
+
+    local build
+    build=$(fetch_build "$device" "$BUILD_VERSION") ||
+        die "Could not fetch builds for $device."
+    [[ -n $build && $build != null ]] ||
+        die "No LineageOS $BUILD_VERSION build found for $device (available: $versions)."
+
+    local date zip_name zip_url zip_sha zip_size
+    date=$(print -r -- "$build" | jq -r '.date')
+    zip_name=$(print -r -- "$build" |
+        jq -r 'first(.files[] | select(.filename | test("^lineage-.*-signed\\.zip$")) | .filename) // empty')
+    zip_url=$(print -r -- "$build" |
+        jq -r 'first(.files[] | select(.filename | test("^lineage-.*-signed\\.zip$")) | .url) // empty')
+    zip_sha=$(print -r -- "$build" |
+        jq -r 'first(.files[] | select(.filename | test("^lineage-.*-signed\\.zip$")) | .sha256) // empty')
+    zip_size=$(print -r -- "$build" |
+        jq -r 'first(.files[] | select(.filename | test("^lineage-.*-signed\\.zip$")) | .size) // 0')
+    [[ -n $zip_name && -n $zip_url ]] ||
+        die "The build for $device does not contain a signed LineageOS zip."
+
+    local -a images=()
+    local f
+    for f in boot.img dtbo.img vendor_kernel_boot.img; do
+        if build_has_file "$build" "$f"; then
+            images+=("$f")
+        fi
+    done
+
+    local recovery_file=""
+    if build_has_file "$build" recovery.img; then
+        recovery_file=recovery.img
+    elif build_has_file "$build" vendor_boot.img; then
+        recovery_file=vendor_boot.img
+    elif build_has_file "$build" boot.img; then
+        # Older devices use boot.img as the recovery image.
+        recovery_file=boot.img
+    else
+        die "The build has no recovery/boot image; this device is not supported by this script."
+    fi
+    if (( ${images[(Ie)$recovery_file]} == 0 )); then
+        images+=("$recovery_file")
+    fi
+    local image_list="${(j: :)images}"
+
+    local workdir
+    if [[ -n $TARGET_DIR ]]; then
+        workdir=$TARGET_DIR
+    else
+        workdir="$CACHE_ROOT/$device/$date"
+    fi
+
+    log "Device: $name ($device)"
+    log "Build:  LineageOS $BUILD_VERSION, $date"
+    log "Zip:    $zip_name ($(human_size "$zip_size"))"
+    log "Images: $image_list"
+    log "Dir:    $workdir"
+    log "Guide:  $WIKI/$device/install/"
+
+    if (( DOWNLOAD_ONLY )); then
+        mkdir -p "$workdir"
+        download_file "$zip_url" "$workdir/$zip_name" "${zip_size:-0}" "$zip_sha"
+        for f in "${images[@]}"; do
+            download_build_file "$build" "$f" "$workdir"
+        done
+        log "Download complete: $workdir"
+        return 0
+    fi
+
+    warn "A clean install erases all data and requires the exact stock firmware listed at the top of the guide."
+    warn "Verify the required Android/firmware version before continuing."
+    confirm "Have you read the guide, verified the firmware version, and backed up your data? Continue?" ||
+        die "Aborted."
+
+    mkdir -p "$workdir"
+    download_file "$zip_url" "$workdir/$zip_name" "${zip_size:-0}" "$zip_sha"
+    for f in "${images[@]}"; do
+        download_build_file "$build" "$f" "$workdir"
+    done
+
+    enter_fastboot
+    ensure_unlocked
+
+    local connected
+    connected=$(fastboot_getvar product)
+    if [[ -n $connected && $connected != "$device" ]]; then
+        die "The connected device is '$connected', but this build is for '$device'. Refusing to flash."
+    elif [[ -z $connected ]]; then
+        warn "Could not verify the connected device codename; check the phone screen carefully."
+    fi
+
+    log "Flashing boot-related partitions..."
+    for f in boot.img dtbo.img vendor_kernel_boot.img; do
+        if [[ " $image_list " == *" $f "* ]]; then
+            log "Flashing ${f%.img}..."
+            fastboot flash "${f%.img}" "$workdir/$f" ||
+                die "Failed to flash ${f%.img}."
+        fi
+    done
+
+    if [[ $recovery_file == vendor_boot.img ]]; then
+        log "Rebooting back into the bootloader..."
+        fastboot reboot bootloader >/dev/null 2>&1 ||
+            fastboot reboot-bootloader >/dev/null 2>&1 ||
+            warn "Could not reboot to the bootloader automatically."
+        sleep 3
+        wait_for_fastboot ||
+            die "Phone did not return to fastboot. Enter the bootloader manually and retry."
+    fi
+
+    log "Flashing Lineage Recovery (${recovery_file%.img})..."
+    fastboot flash "${recovery_file%.img}" "$workdir/$recovery_file" ||
+        die "Failed to flash Lineage Recovery."
+
+    log "Rebooting into recovery..."
+    if ! fastboot reboot recovery >/dev/null 2>&1; then
+        warn "'fastboot reboot recovery' is not supported by this bootloader."
+        warn "Reboot the phone and select 'Recovery' with the volume/power buttons."
+        fastboot reboot >/dev/null 2>&1 || true
+    fi
+
+    cat <<EOF
+
+In Lineage Recovery on the phone:
+  1. Factory Reset -> Format data / factory reset -> confirm
+  2. Back to the main menu
+  3. Apply update -> Apply from ADB
+
+Do not reboot before the sideload is complete.
+EOF
+
+    wait_for_sideload 1800
+    sideload_zip "$workdir/$zip_name"
+
+    cat <<EOF
+
+LineageOS was installed successfully.
+  * Reboot to system from the recovery menu (Reboot system now).
+  * The first boot can take up to 15 minutes.
+  * If you use GApps/microG/add-ons, install them now, before the first boot.
+  * Do not relock the bootloader unless the LineageOS FAQ for your device
+    explicitly says it is safe: https://wiki.lineageos.org/faq
+EOF
+}
+
+cmd_download() {
+    DOWNLOAD_ONLY=1
+    cmd_install
+}
+
+cmd_update() {
+    need curl
+    need jq
+    need sha256sum
+    need adb "install android-tools"
+    need timeout "install coreutils"
+
+    local zip=$ZIP_FILE
+    if [[ -z $zip && ${#POSITIONAL[@]} -gt 0 ]]; then
+        zip=${POSITIONAL[1]}
+    fi
+
+    ensure_adb
+    local state
+    state=$(adb_state)
+    case $state in
+        device|recovery|sideload) ;;
+        *)
+            die "ADB state is '${state:-none}'. Boot the phone normally with USB debugging enabled."
+            ;;
+    esac
+
+    local device="" installed="" installed_branch="" installed_date=""
+    if [[ $state == device ]]; then
+        device=$(adb_cmd shell getprop ro.product.device 2>/dev/null | tr -d '\r')
+        installed=$(adb_cmd shell getprop ro.lineage.version 2>/dev/null | tr -d '\r')
+        installed_branch=$(adb_cmd shell getprop ro.lineage.build.version 2>/dev/null | tr -d '\r')
+        installed_date=$(print -r -- "$installed" | grep -oE '[0-9]{8}' | head -1 || true)
+    fi
+
+    local updated_zip=""
+    if [[ -n $zip ]]; then
+        [[ -f $zip ]] || die "Update zip not found: $zip"
+        zip=$(realpath "$zip")
+        if [[ ${zip:t} != *-signed.zip ]]; then
+            warn "This does not look like a signed LineageOS zip: ${zip:t}"
+            confirm "Sideload it anyway? The recovery will verify its signature." ||
+                die "Aborted."
+        fi
+        updated_zip=$zip
+        log "Using local update: $updated_zip"
+    else
+        [[ $state == device ]] ||
+            die "Connect the phone in normal Android mode, or pass a local zip: lineageos update /path/to.zip"
+        [[ -n $device ]] || die "Could not determine the device codename."
+
+        local info branch
+        info=$(curl -fsSL "$API/devices/$device" 2>/dev/null) ||
+            die "Device '$device' is not officially supported by LineageOS (or the API is unreachable)."
+        if [[ -n $BUILD_VERSION ]]; then
+            branch=$BUILD_VERSION
+        elif [[ -n $installed_branch ]]; then
+            branch=$installed_branch
+        else
+            branch=$(print -r -- "$info" | jq -r '.versions[0]')
+            warn "Could not determine the installed LineageOS branch; using $branch."
+        fi
+
+        local build
+        build=$(fetch_build "$device" "$branch" || true)
+        if [[ -z $build || $build == null ]]; then
+            die "No LineageOS $branch builds found for $device. Pass --build <version> to choose another branch."
+        fi
+        [[ -n $build && $build != null ]] ||
+            die "No update found for $device."
+
+        local date zip_name zip_url zip_sha zip_size
+        date=$(print -r -- "$build" | jq -r '.date')
+        zip_name=$(print -r -- "$build" |
+            jq -r 'first(.files[] | select(.filename | test("^lineage-.*-signed\\.zip$")) | .filename) // empty')
+        zip_url=$(print -r -- "$build" |
+            jq -r 'first(.files[] | select(.filename | test("^lineage-.*-signed\\.zip$")) | .url) // empty')
+        zip_sha=$(print -r -- "$build" |
+            jq -r 'first(.files[] | select(.filename | test("^lineage-.*-signed\\.zip$")) | .sha256) // empty')
+        zip_size=$(print -r -- "$build" |
+            jq -r 'first(.files[] | select(.filename | test("^lineage-.*-signed\\.zip$")) | .size) // 0')
+        [[ -n $zip_name && -n $zip_url ]] ||
+            die "The latest build has no signed zip."
+
+        log "Installed: ${installed:-unknown LineageOS build}"
+        log "Latest:    LineageOS $branch $date"
+
+        local is_newer=0
+        if [[ -n $installed_date ]]; then
+            if [[ $installed_date < ${date//-/} ]]; then
+                is_newer=1
+            fi
+        else
+            warn "Could not determine the installed build date."
+            is_newer=1
+        fi
+
+        if (( ! is_newer && ! FORCE )); then
+            log "The installed build is current or newer than the latest official build."
+            log "Use --force to sideload it again."
+            return 0
+        fi
+        if (( ! is_newer && FORCE )); then
+            warn "Forcing a reinstall of the same build."
+        fi
+
+        local workdir
+        if [[ -n $TARGET_DIR ]]; then
+            workdir=$TARGET_DIR
+        else
+            workdir="$CACHE_ROOT/$device/update-$date"
+        fi
+        mkdir -p "$workdir"
+        download_file "$zip_url" "$workdir/$zip_name" "${zip_size:-0}" "$zip_sha"
+        updated_zip="$workdir/$zip_name"
+    fi
+
+    warn "The built-in LineageOS Updater is recommended for normal updates."
+    warn "It handles add-on (GApps/microG) survival more reliably than sideloading."
+    confirm "Reboot into recovery and sideload ${updated_zip:t}?" ||
+        die "Aborted."
+
+    if [[ $state == device ]]; then
+        log "Rebooting into sideload mode..."
+        adb_cmd reboot sideload || die "Could not reboot into sideload mode."
+    elif [[ $state == recovery ]]; then
+        cat <<'EOF'
+In Lineage Recovery on the phone:
+  Apply update -> Apply from ADB
+EOF
+    else
+        log "The phone is already in sideload mode."
+    fi
+
+    wait_for_sideload 1800
+    sideload_zip "$updated_zip"
+
+    cat <<EOF
+Update complete.
+  * Reboot to system from the recovery menu.
+  * The first boot after an update can take a few minutes.
+EOF
+}
+
+apply_positional_device() {
+    if [[ -z $DEVICE && ${#POSITIONAL[@]} -gt 0 ]]; then
+        DEVICE=${POSITIONAL[1]}
+    fi
+    if [[ -n $DEVICE ]]; then
+        DEVICE=${DEVICE:l}
+    fi
+}
+
+main() {
+    local cmd=${1:-help}
+    [[ $# -gt 0 ]] && shift
+
+    case $cmd in
+        install)
+            parse_args "$@"
+            apply_positional_device
+            cmd_install
+            ;;
+        download)
+            parse_args "$@"
+            apply_positional_device
+            cmd_download
+            ;;
+        update)
+            parse_args "$@"
+            cmd_update
+            ;;
+        status)
+            parse_args "$@"
+            apply_positional_device
+            cmd_status
+            ;;
+        help|-h|--help)
+            usage
+            ;;
+        *)
+            die "Unknown command: $cmd (try 'lineageos help')"
+            ;;
+    esac
+}
+
+main "$@"

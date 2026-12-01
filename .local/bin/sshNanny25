@@ -1,7 +1,12 @@
 #!/usr/bin/env zsh
-# SSH to nanny25
-# BETTER: add to ~/.ssh/config:
+# SSH to a configured remote host.
+# Define the host, user, and hostname in ~/.ssh/config (not tracked here), e.g.:
 #   Host nanny25
-#     HostName nanny25
-#     User cathere
-exec ssh nanny25
+#     HostName <hostname>
+#     User <username>
+#
+# Override target with: NANNY25_SSH_TARGET=<ssh-alias-or-user@host>
+set -euo pipefail
+
+target="${NANNY25_SSH_TARGET:-nanny25}"
+exec ssh "$target"

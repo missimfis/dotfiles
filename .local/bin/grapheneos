@@ -1,0 +1,856 @@
+#!/usr/bin/env zsh
+# -----------------------------------------------------------------------------
+# grapheneos - download, install and verify GrapheneOS on Pixel devices
+#
+# The official web installer is easier for most people:
+#   https://grapheneos.org/install/web
+# This script follows the official CLI install guide:
+#   https://grapheneos.org/install/cli
+#
+# Only Google Pixel devices are supported by GrapheneOS.
+# -----------------------------------------------------------------------------
+set -euo pipefail
+IFS=$'\n\t'
+
+readonly RELEASES="https://releases.grapheneos.org"
+readonly CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/grapheneos"
+readonly MIN_FASTBOOT="35.0.1"
+
+DEVICE=""
+CHANNEL="stable"
+TARGET_DIR=""
+ASSUME_YES=0
+FORCE=0
+DOWNLOAD_ONLY=0
+SIDELOAD=0
+LOCK_AFTER=0
+ZIP_FILE=""
+POSITIONAL=()
+ADB_ARGS=(adb)
+
+log() { printf '[%s] %s\n' "$(date '+%H:%M')" "$*"; }
+warn() { log "WARN: $*"; }
+die() {
+    log "ERROR: $*" >&2
+    exit 1
+}
+
+need() {
+    command -v "$1" >/dev/null 2>&1 || die "Missing dependency '$1'${2:+ - $2}"
+}
+
+confirm() {
+    (( ASSUME_YES )) && return 0
+    local answer
+    printf '%s [y/N] ' "$1"
+    if ! read -r answer; then
+        printf '\n'
+        return 1
+    fi
+    [[ ${answer:l} == y || ${answer:l} == yes ]]
+}
+
+usage() {
+    cat <<'EOF'
+grapheneos - download, install and verify GrapheneOS
+
+Usage:
+  grapheneos status [codename]       Show connected device and latest release
+  grapheneos download [codename]     Download and verify factory images
+  grapheneos install [codename]      Guided clean install (wipes the device)
+  grapheneos update                  Check for an update (no changes)
+  grapheneos update --sideload       Download a full OTA and sideload it
+  grapheneos update --zip FILE       Sideload a local full OTA package
+  grapheneos verify FILE.zip         Verify a factory image signature
+  grapheneos lock                    Lock the bootloader (wipes data again)
+  grapheneos help                    Show this help
+
+Options:
+  -d, --device CODENAME   Pixel codename (e.g. lynx). Auto-detected if omitted.
+  -c, --channel CHANNEL   Release channel: stable (default), beta or alpha.
+      --dir DIR           Download directory (default: cache, see below).
+  -y, --yes               Do not ask for confirmation.
+  -f, --force             Continue even if the installed build is current/newer.
+      --zip FILE          Local full OTA package for "update" (implies sideload).
+      --sideload          With "update": download the full OTA and sideload it.
+      --lock              Lock the bootloader right after flashing.
+                          Strongly recommended; locking wipes data again.
+  -h, --help              Show this help.
+
+Downloads are cached in:
+  ${XDG_CACHE_HOME:-$HOME/.cache}/grapheneos/<codename>/
+
+Notes:
+  * You need an unlocked bootloader with "OEM unlocking" enabled, and
+    fastboot >= 35.0.1 (Arch/Artix: sudo pacman -S android-tools android-udev).
+  * GrapheneOS updates itself over the air. Use Settings -> System ->
+    System update when possible; --sideload is for offline devices.
+  * Locking the bootloader is strongly recommended after installation.
+    Do it before the first boot; it wipes the device again.
+  * If fastboot reports the USB device is claimed or busy, stop fwupd.
+  * With multiple ADB devices connected, set ANDROID_SERIAL=<serial>.
+EOF
+}
+
+parse_args() {
+    POSITIONAL=()
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -d|--device)
+                [[ $# -ge 2 ]] || die "Option $1 requires a codename"
+                DEVICE=$2
+                shift 2
+                ;;
+            -c|--channel)
+                [[ $# -ge 2 ]] || die "Option $1 requires a channel"
+                CHANNEL=$2
+                shift 2
+                ;;
+            --dir)
+                [[ $# -ge 2 ]] || die "Option --dir requires a path"
+                TARGET_DIR=$2
+                shift 2
+                ;;
+            -y|--yes)
+                ASSUME_YES=1
+                shift
+                ;;
+            -f|--force)
+                FORCE=1
+                shift
+                ;;
+            --zip)
+                [[ $# -ge 2 ]] || die "Option --zip requires a file"
+                ZIP_FILE=$2
+                shift 2
+                ;;
+            --sideload)
+                SIDELOAD=1
+                shift
+                ;;
+            --lock)
+                LOCK_AFTER=1
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            --)
+                shift
+                while [[ $# -gt 0 ]]; do
+                    POSITIONAL+=("$1")
+                    shift
+                done
+                ;;
+            -*)
+                die "Unknown option: $1 (try 'grapheneos help')"
+                ;;
+            *)
+                POSITIONAL+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    CHANNEL=${CHANNEL:l}
+    if [[ -n $DEVICE ]]; then
+        DEVICE=${DEVICE:l}
+    fi
+
+    case $CHANNEL in
+        stable|beta|alpha) ;;
+        *) die "Unknown channel '$CHANNEL' (use stable, beta or alpha)" ;;
+    esac
+}
+
+human_size() {
+    awk -v b="${1:-0}" 'BEGIN {
+        split("B KiB MiB GiB TiB", u, " ")
+        i = 1
+        while (b >= 1024 && i < 5) { b /= 1024; i++ }
+        printf (i == 1 ? "%d %s" : "%.1f %s"), b, u[i]
+    }'
+}
+
+remote_size() {
+    curl -fsIL "$1" | tr -d '\r' |
+        awk 'tolower($1) == "content-length:" { n = $2 } END { print n+0 }'
+}
+
+init_adb_args() {
+    ADB_ARGS=(adb)
+    if [[ -n ${ANDROID_SERIAL:-} ]]; then
+        ADB_ARGS+=(-s "$ANDROID_SERIAL")
+    else
+        ADB_ARGS+=(-d)
+    fi
+}
+
+adb_cmd() {
+    "${ADB_ARGS[@]}" "$@"
+}
+
+adb_state() {
+    init_adb_args
+    "${ADB_ARGS[@]}" get-state 2>/dev/null | tr -d '\r' || true
+}
+
+ensure_adb() {
+    need adb "install android-tools"
+    init_adb_args
+    if [[ -n ${ANDROID_SERIAL:-} ]]; then
+        adb_cmd get-state >/dev/null 2>&1 ||
+            die "No ADB device with serial '$ANDROID_SERIAL'."
+        return 0
+    fi
+
+    local out count
+    out=$(adb devices | awk 'NR > 1 && NF')
+    if [[ -z $out ]]; then
+        die "No ADB device found. Connect the phone, enable USB debugging, and accept the authorization prompt."
+    fi
+    if print -r -- "$out" | grep -q 'no permissions'; then
+        die "ADB has no permission to access the phone. Install android-udev (sudo pacman -S android-udev) and reconnect."
+    fi
+    if print -r -- "$out" | grep -q 'unauthorized'; then
+        die "ADB device is unauthorized. Unlock the phone and accept the 'Allow USB debugging' prompt."
+    fi
+    if print -r -- "$out" | grep -q 'offline'; then
+        die "ADB device is offline. Reconnect the USB cable or restart the ADB server (adb kill-server)."
+    fi
+    count=$(print -r -- "$out" | awk 'NF { n++ } END { print n+0 }')
+    (( count == 1 )) ||
+        die "Expected exactly one ADB device, found $count. Disconnect the others or set ANDROID_SERIAL."
+}
+
+fastboot_count() {
+    fastboot devices 2>/dev/null | awk 'NF { n++ } END { print n+0 }'
+}
+
+fastboot_getvar() {
+    fastboot getvar "$1" 2>&1 | tr -d '\r' |
+        awk -v key="$1" 'index($0, key ":") == 1 {
+            sub("^[^:]*:[ ]*", ""); print; exit
+        }'
+}
+
+wait_for_fastboot() {
+    local i
+    for i in {1..120}; do
+        if (( $(fastboot_count) == 1 )); then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+enter_fastboot() {
+    need fastboot "install android-tools"
+    local count
+    count=$(fastboot_count)
+    if (( count == 1 )); then
+        return 0
+    fi
+    (( count == 0 )) ||
+        die "Multiple devices are in fastboot mode. Connect only the target phone."
+
+    ensure_adb
+    log "Rebooting into the bootloader..."
+    adb_cmd reboot bootloader || die "Could not reboot into the bootloader."
+    wait_for_fastboot ||
+        die "Timed out waiting for fastboot. Hold Volume Down + Power to enter the bootloader, then retry."
+}
+
+detect_device() {
+    local state
+    state=$(adb_state)
+    if [[ $state == device ]]; then
+        ensure_adb
+        adb_cmd shell getprop ro.product.device 2>/dev/null | tr -d '\r'
+    elif (( $(fastboot_count) == 1 )); then
+        fastboot_getvar product
+    fi
+}
+
+check_fastboot_version() {
+    need fastboot "install android-tools"
+    local raw version
+    raw=$(fastboot --version 2>/dev/null | head -1)
+    version=$(print -r -- "$raw" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^ -]*' | head -1)
+    [[ -n $version ]] || die "Could not determine the fastboot version."
+    if [[ $version != "$(printf '%s\n%s\n' "$version" "$MIN_FASTBOOT" | sort -V | tail -1)" ]]; then
+        die "fastboot $version is too old; GrapheneOS requires >= $MIN_FASTBOOT."
+    fi
+}
+
+fetch_release() {
+    local device=$1 channel=$2
+    curl -fsSL "$RELEASES/$device-$channel" 2>/dev/null || return 1
+}
+
+extract_zip() {
+    local zip=$1 dir=$2
+    mkdir -p "$dir"
+    if command -v bsdtar >/dev/null 2>&1; then
+        bsdtar -xf "$zip" -C "$dir"
+    elif command -v unzip >/dev/null 2>&1; then
+        unzip -oq "$zip" -d "$dir"
+    else
+        die "Install bsdtar (libarchive) or unzip to extract the factory images."
+    fi
+}
+
+download_file() {
+    local url=$1 dest=$2 size=${3:-0}
+    local dir=${dest:h}
+
+    mkdir -p "$dir"
+
+    if [[ -f $dest ]]; then
+        if (( size > 0 )) && [[ $(stat -c %s "$dest") -eq $size ]]; then
+            log "Using cached ${dest:t}"
+            return 0
+        elif (( size == 0 )) && [[ -s $dest ]]; then
+            log "Using existing ${dest:t}"
+            return 0
+        fi
+        warn "Cached ${dest:t} is incomplete; downloading it again."
+    fi
+
+    if (( size > 0 )); then
+        log "Downloading ${dest:t} ($(human_size "$size"))..."
+    else
+        log "Downloading ${dest:t}..."
+    fi
+
+    if ! curl -fL --retry 3 --retry-delay 2 --progress-bar \
+        -o "$dest.part" "$url"; then
+        rm -f "$dest.part"
+        die "Download failed: $url"
+    fi
+    mv -f "$dest.part" "$dest"
+
+    if (( size > 0 )) && [[ $(stat -c %s "$dest") -ne $size ]]; then
+        rm -f "$dest"
+        die "Size mismatch for ${dest:t}."
+    fi
+}
+
+fetch_allowed_signers() {
+    local dest=$1
+    mkdir -p "${dest:h}"
+    if curl -fsSL -o "$dest.part" "$RELEASES/allowed_signers" 2>/dev/null; then
+        mv -f "$dest.part" "$dest"
+        return 0
+    fi
+    rm -f "$dest.part"
+    [[ -s $dest ]] || die "Could not download GrapheneOS's allowed_signers file."
+    warn "Could not refresh allowed_signers; using the cached copy."
+}
+
+verify_factory_zip() {
+    local zip=$1 sig=$2 signers=$3
+    [[ -f $zip ]] || die "Factory image not found: $zip"
+    [[ -f $sig ]] || die "Signature file not found: $sig"
+    need ssh-keygen "install openssh"
+
+    log "Verifying factory image signature..."
+    if ! ssh-keygen -Y verify -f "$signers" -I contact@grapheneos.org \
+        -n "factory images" -s "$sig" < "$zip"; then
+        die "Signature verification FAILED. Do not flash this file."
+    fi
+    log "Signature verified."
+}
+
+ensure_unlocked() {
+    local unlocked
+    unlocked=$(fastboot_getvar unlocked)
+    if [[ $unlocked == yes ]]; then
+        return 0
+    fi
+    if [[ -z $unlocked ]]; then
+        confirm "Could not read the bootloader state. Is the bootloader already unlocked?" ||
+            die "Aborted. Unlock the bootloader first."
+        return 0
+    fi
+
+    warn "The bootloader is locked."
+    cat <<EOF
+
+Unlock it before installing GrapheneOS:
+  1. Boot the stock OS and enable Developer options (tap Build number 7x).
+  2. Settings -> System -> Developer options -> enable "OEM unlocking".
+  3. Connect USB, then run:  fastboot flashing unlock
+  4. Confirm on the phone (this wipes all data), then re-run this script.
+
+Official guide: https://grapheneos.org/install/cli
+EOF
+    die "Unlock the bootloader first."
+}
+
+lock_bootloader() {
+    local count unlocked i
+    count=$(fastboot_count)
+    if (( count != 1 )); then
+        warn "The phone is not in fastboot mode; cannot lock the bootloader."
+        return 1
+    fi
+
+    unlocked=$(fastboot_getvar unlocked)
+    if [[ $unlocked == no ]]; then
+        log "The bootloader is already locked."
+        return 0
+    fi
+
+    warn "Locking the bootloader wipes all data again."
+    confirm "Lock the bootloader now? This is strongly recommended." ||
+        { log "Bootloader left unlocked."; return 0; }
+
+    fastboot flashing lock ||
+        die "Could not lock the bootloader. Check the phone screen and retry."
+    log "Confirm the lock prompt on the phone (Volume keys + Power)."
+
+    for i in {1..120}; do
+        unlocked=$(fastboot_getvar unlocked 2>/dev/null || true)
+        if [[ $unlocked == no ]]; then
+            log "Bootloader locked."
+            return 0
+        fi
+        sleep 1
+    done
+    warn "Could not confirm the lock state; check the bootloader screen."
+}
+
+sideload_zip() {
+    local zip=$1 out rc logfile
+    need mktemp "install coreutils"
+
+    logfile=$(mktemp) || die "Could not create a temporary log file."
+    log "Sideloading ${zip:t}..."
+    set +e
+    adb_cmd sideload "$zip" 2>&1 | tee "$logfile"
+    rc=${pipestatus[1]}
+    set -e
+    out=$(<"$logfile")
+    rm -f "$logfile"
+
+    if (( rc != 0 )) &&
+        [[ $out != *"failed to read command: Success"* &&
+            $out != *"failed to read command: No error"* &&
+            $out != *"failed to read command: Undefined error: 0"* ]]; then
+        die "Sideload failed (exit $rc). Check the phone screen for the actual error."
+    fi
+    if [[ $out != *"Total xfer: 1."* && $out != *"100%"* ]]; then
+        warn "Sideload finished without the usual 100% confirmation; verify the result on the phone."
+    fi
+    log "Sideload complete."
+}
+
+is_grapheneos() {
+    local packages
+    packages=$(adb_cmd shell pm list packages 2>/dev/null || true)
+    [[ $packages == *grapheneos* ]]
+}
+
+wait_for_sideload() {
+    local seconds=${1:-1800}
+    log "Waiting for the phone to enter sideload mode..."
+    if ! timeout "$seconds" "${ADB_ARGS[@]}" wait-for-sideload; then
+        die "Timed out waiting for sideload mode. In recovery choose: Apply update -> Apply from ADB."
+    fi
+}
+
+cmd_status() {
+    need curl
+    need awk
+
+    local device=$DEVICE
+    local state
+    state=$(adb_state)
+
+    if [[ -z $device && $state == device ]]; then
+        device=$(detect_device || true)
+    fi
+    if [[ -z $device ]] && (( $(fastboot_count) == 1 )); then
+        device=$(fastboot_getvar product)
+    fi
+    if [[ -z $device ]]; then
+        log "No device detected (ADB state: ${state:-none}). Pass a codename, e.g. 'grapheneos status lynx'."
+        return 0
+    fi
+
+    log "Device codename: $device"
+
+    local info version
+    if ! info=$(fetch_release "$device" "$CHANNEL"); then
+        warn "'$device' is not supported on the GrapheneOS $CHANNEL channel."
+        return 1
+    fi
+    version=$(print -r -- "$info" | awk '{print $1}')
+
+    if [[ $state == device ]]; then
+        ensure_adb
+        local installed android patch build_id
+        installed=$(adb_cmd shell getprop ro.build.version.incremental 2>/dev/null | tr -d '\r')
+        android=$(adb_cmd shell getprop ro.build.version.release 2>/dev/null | tr -d '\r')
+        patch=$(adb_cmd shell getprop ro.build.version.security_patch 2>/dev/null | tr -d '\r')
+        build_id=$(adb_cmd shell getprop ro.build.id 2>/dev/null | tr -d '\r')
+        log "Installed: ${installed:-unknown} (Android ${android:-unknown}, ${build_id:-unknown build})"
+        log "Security patch: ${patch:-unknown}"
+        if is_grapheneos; then
+            log "OS: GrapheneOS"
+        else
+            warn "Could not confirm GrapheneOS (app.grapheneos.* packages not found)."
+        fi
+    elif (( $(fastboot_count) == 1 )); then
+        log "Bootloader: $(fastboot_getvar unlocked | sed 's/^yes$/unlocked/; s/^no$/locked/')"
+    else
+        log "ADB state: ${state:-not connected}"
+    fi
+
+    log "Latest $CHANNEL: $version"
+    log "Download: $RELEASES/$device-install-$version.zip"
+
+    if [[ $state == device && $installed == <-> ]]; then
+        if (( installed >= version )); then
+            log "Status: up to date."
+        else
+            log "Status: update available ($installed -> $version)."
+        fi
+    fi
+}
+
+cmd_install() {
+    need curl
+    need awk
+    need stat
+
+    if (( ! DOWNLOAD_ONLY )); then
+        check_fastboot_version
+        need timeout "install coreutils"
+    fi
+
+    local device=$DEVICE
+    if [[ -z $device ]]; then
+        if (( DOWNLOAD_ONLY )); then
+            die "Specify the device codename: grapheneos download <codename>"
+        fi
+        device=$(detect_device || true)
+    fi
+    [[ -n $device ]] ||
+        die "No device detected. Pass the codename explicitly: grapheneos install <codename> (if the phone is booted, enable USB debugging and accept the prompt)"
+
+    local info version
+    info=$(fetch_release "$device" "$CHANNEL") ||
+        die "Device '$device' is not supported on the GrapheneOS $CHANNEL channel."
+    version=$(print -r -- "$info" | awk '{print $1}')
+    [[ $version == <-> ]] || die "Unexpected release metadata: $info"
+
+    local workdir
+    if [[ -n $TARGET_DIR ]]; then
+        workdir=$TARGET_DIR
+    else
+        workdir="$CACHE_ROOT/$device/$version"
+    fi
+    mkdir -p "$workdir"
+
+    local zip_name="$device-install-$version.zip"
+    local zip_url="$RELEASES/$zip_name"
+    local zip_path="$workdir/$zip_name"
+    local size
+    size=$(remote_size "$zip_url")
+
+    log "Device:  $device"
+    log "Release: GrapheneOS $version ($CHANNEL)"
+    log "Zip:     $zip_name ($(human_size "$size"))"
+    log "Dir:     $workdir"
+    log "Guide:   https://grapheneos.org/install/cli"
+
+    if (( ! DOWNLOAD_ONLY )); then
+        warn "This replaces the operating system and wipes all data."
+        warn "The bootloader must be unlocked and 'OEM unlocking' must be enabled."
+        confirm "Have you backed up your data and read the official guide? Continue?" ||
+            die "Aborted."
+    fi
+
+    download_file "$zip_url" "$zip_path" "$size"
+    download_file "$zip_url.sig" "$zip_path.sig" 0
+    fetch_allowed_signers "$workdir/allowed_signers"
+    verify_factory_zip "$zip_path" "$zip_path.sig" "$workdir/allowed_signers"
+
+    if (( DOWNLOAD_ONLY )); then
+        log "Download and verification complete: $workdir"
+        return 0
+    fi
+
+    log "Extracting factory images..."
+    extract_zip "$zip_path" "$workdir"
+
+    local flash_script=""
+    if [[ -f "$workdir/$device-install-$version/flash-all.sh" ]]; then
+        flash_script="$workdir/$device-install-$version/flash-all.sh"
+    else
+        flash_script=$(find "$workdir" -maxdepth 3 -name flash-all.sh -print -quit)
+    fi
+    [[ -n $flash_script ]] || die "flash-all.sh was not found in the factory image zip."
+
+    enter_fastboot
+    ensure_unlocked
+
+    local connected
+    connected=$(fastboot_getvar product)
+    if [[ -n $connected && $connected != "$device" ]]; then
+        die "The connected device is '$connected', but this release is for '$device'. Refusing to flash."
+    elif [[ -z $connected ]]; then
+        warn "Could not verify the connected device codename; check the phone screen carefully."
+    fi
+
+    log "Flashing GrapheneOS $version; this takes several minutes."
+    warn "Do not touch the phone or unplug the USB cable until the script finishes."
+    mkdir -p "$workdir/tmp"
+    if ! (
+        cd "$(dirname "$flash_script")" &&
+            TMPDIR="$workdir/tmp" bash ./flash-all.sh
+    ); then
+        die "flash-all.sh failed. Read the output above; the phone is probably still in fastboot."
+    fi
+
+    log "GrapheneOS $version was flashed successfully."
+    if (( LOCK_AFTER )); then
+        lock_bootloader || warn "Lock the bootloader manually from fastboot before booting."
+    else
+        cat <<'EOF'
+
+Next steps (official order):
+  1. The phone should still be in the bootloader.
+  2. Lock the bootloader BEFORE booting (strongly recommended):
+       grapheneos lock
+     or from the bootloader: fastboot flashing lock
+     Locking wipes all data again; there is none yet.
+  3. Boot the phone (press Power on the bootloader screen).
+  4. Complete setup; leave "OEM unlocking" disabled at the end.
+EOF
+    fi
+}
+
+cmd_download() {
+    DOWNLOAD_ONLY=1
+    cmd_install
+}
+
+cmd_update() {
+    need curl
+    need awk
+    need adb "install android-tools"
+    need timeout "install coreutils"
+
+    local zip=$ZIP_FILE
+    if [[ -z $zip && ${#POSITIONAL[@]} -gt 0 ]]; then
+        zip=${POSITIONAL[1]}
+    fi
+    local state device installed
+    ensure_adb
+    state=$(adb_state)
+    case $state in
+        device|recovery|sideload) ;;
+        *)
+            die "ADB state is '${state:-none}'. Boot the phone with USB debugging enabled, or use --zip."
+            ;;
+    esac
+
+    if [[ $state == device ]]; then
+        device=$(adb_cmd shell getprop ro.product.device 2>/dev/null | tr -d '\r')
+        installed=$(adb_cmd shell getprop ro.build.version.incremental 2>/dev/null | tr -d '\r')
+        if [[ $installed != <-> ]]; then
+            installed=$(adb_cmd shell getprop ro.build.fingerprint 2>/dev/null |
+                tr -d '\r' | sed -nE 's|.*/([0-9]{10}):.*|\1|p')
+        fi
+        if ! is_grapheneos; then
+            warn "This does not look like GrapheneOS (no GrapheneOS packages found)."
+            warn "Use 'grapheneos install' instead of updating a stock device."
+        fi
+    fi
+
+    local version="" info=""
+    if [[ -z $zip ]]; then
+        [[ $state == device ]] ||
+            die "Connect the phone in normal Android mode, or pass a full OTA with --zip."
+        [[ -n $device ]] || die "Could not determine the device codename."
+        info=$(fetch_release "$device" "$CHANNEL") ||
+            die "Device '$device' is not supported on the GrapheneOS $CHANNEL channel."
+        version=$(print -r -- "$info" | awk '{print $1}')
+    fi
+
+    if [[ -n $zip ]]; then
+        [[ -f $zip ]] || die "Update package not found: $zip"
+        zip=$(realpath "$zip")
+        if [[ ${zip:t} != *ota_update* ]]; then
+            warn "This is not named like a GrapheneOS full OTA package: ${zip:t}"
+        fi
+        log "Using local update: $zip"
+    else
+        log "Installed: ${installed:-unknown GrapheneOS build}"
+        log "Latest $CHANNEL: $version"
+
+        if [[ $installed == <-> ]]; then
+            if (( installed > version )) && (( ! FORCE )); then
+                warn "The installed build is newer than the $CHANNEL channel release."
+                warn "Use --force to sideload an older package anyway (downgrades are usually blocked)."
+                return 0
+            fi
+            if (( installed >= version )) && (( ! FORCE )); then
+                log "Already up to date."
+                return 0
+            fi
+        else
+            warn "Could not determine the installed GrapheneOS build."
+        fi
+
+        if (( ! SIDELOAD )); then
+            cat <<EOF
+
+An update to $version is available.
+The recommended way to update is on the phone:
+  Settings -> System -> System update -> Check for updates
+
+For an offline/full-package update, re-run:
+  grapheneos update --sideload
+EOF
+            return 0
+        fi
+    fi
+
+    if [[ -z $zip ]]; then
+        local ota_name="$device-ota_update-$version.zip"
+        local workdir
+        if [[ -n $TARGET_DIR ]]; then
+            workdir=$TARGET_DIR
+        else
+            workdir="$CACHE_ROOT/$device/ota-$version"
+        fi
+        mkdir -p "$workdir"
+        zip="$workdir/$ota_name"
+        if [[ ! -f $zip ]]; then
+            local size
+            size=$(remote_size "$RELEASES/$ota_name")
+            [[ $size -gt 0 ]] || die "Could not find $ota_name on the release server."
+            download_file "$RELEASES/$ota_name" "$zip" "$size"
+        else
+            log "Using cached ${zip:t}"
+        fi
+    fi
+
+    warn "The built-in system updater is preferred; sideloading uses the full OTA package."
+    confirm "Reboot into recovery and sideload ${zip:t}?" ||
+        die "Aborted."
+
+    if [[ $state == device ]]; then
+        log "Rebooting into sideload mode..."
+        adb_cmd reboot sideload || die "Could not reboot into sideload mode."
+    elif [[ $state == recovery ]]; then
+        cat <<'EOF'
+In recovery on the phone:
+  Apply update -> Apply from ADB
+EOF
+    else
+        log "The phone is already in sideload mode."
+    fi
+
+    wait_for_sideload 1800
+    sideload_zip "$zip"
+
+    cat <<EOF
+Update complete.
+  * Reboot to system from the recovery menu.
+  * The first boot after an update can take a few minutes.
+EOF
+}
+
+cmd_verify() {
+    need curl
+    need ssh-keygen "install openssh"
+
+    local zip=$ZIP_FILE
+    if [[ -z $zip && ${#POSITIONAL[@]} -gt 0 ]]; then
+        zip=${POSITIONAL[1]}
+    fi
+    [[ -n $zip ]] || die "Usage: grapheneos verify /path/to/device-install-VERSION.zip"
+    [[ -f $zip ]] || die "File not found: $zip"
+    zip=$(realpath "$zip")
+
+    local sig="$zip.sig"
+    if [[ ! -f $sig ]]; then
+        if [[ ${zip:t} == *-install-*.zip ]]; then
+            log "Signature missing; downloading ${zip:t}.sig..."
+            curl -fsSL -o "$sig.part" "$RELEASES/${zip:t}.sig" 2>/dev/null ||
+                die "Could not download the signature."
+            mv -f "$sig.part" "$sig"
+        else
+            die "Signature file not found: $sig"
+        fi
+    fi
+
+    local signers="$CACHE_ROOT/allowed_signers"
+    fetch_allowed_signers "$signers"
+    verify_factory_zip "$zip" "$sig" "$signers"
+}
+
+cmd_lock() {
+    need fastboot "install android-tools"
+    enter_fastboot
+    lock_bootloader
+}
+
+apply_positional_device() {
+    if [[ -z $DEVICE && ${#POSITIONAL[@]} -gt 0 ]]; then
+        DEVICE=${POSITIONAL[1]}
+    fi
+    if [[ -n $DEVICE ]]; then
+        DEVICE=${DEVICE:l}
+    fi
+}
+
+main() {
+    local cmd=${1:-help}
+    [[ $# -gt 0 ]] && shift
+
+    case $cmd in
+        install)
+            parse_args "$@"
+            apply_positional_device
+            cmd_install
+            ;;
+        download)
+            parse_args "$@"
+            apply_positional_device
+            cmd_download
+            ;;
+        update)
+            parse_args "$@"
+            cmd_update
+            ;;
+        status)
+            parse_args "$@"
+            apply_positional_device
+            cmd_status
+            ;;
+        verify)
+            parse_args "$@"
+            cmd_verify
+            ;;
+        lock)
+            parse_args "$@"
+            cmd_lock
+            ;;
+        help|-h|--help)
+            usage
+            ;;
+        *)
+            die "Unknown command: $cmd (try 'grapheneos help')"
+            ;;
+    esac
+}
+
+main "$@"

@@ -1,0 +1,12 @@
+[Unit]
+Description=Ollama AI Model Server
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ollama serve
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

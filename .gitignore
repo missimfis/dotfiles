@@ -12,7 +12,8 @@
 .config/backup/excludes
 .config/sysctl.conf
 .config/topgrade.toml
-.config/opencode/
+# Keep OpenCode config out of the repo (symlink to ~/.config-opencode)
+.config/opencode
 
 # App-generated configs (not hand-crafted)
 .config/GIMP/
@@ -24,9 +25,89 @@
 .config/ironclaw/
 .config/ephoto/
 
+# Application state / machine-generated data
+# (~/.config is a symlink into this repo, so all of this lives inside the tree)
+.config/Beyond-All-Reason/
+.config/FigCraft/
+.config/Mumble/
+.config/Proton/
+.config/QtProject.conf
+.config/Signal/
+.config/Thunar/
+.config/chess-tui/
+.config/designcraft/
+.config/dnscrypt-proxy/blocklists/
+.config/etr/
+.config/gtk-2.0/
+.config/libreoffice/
+.config/lightcraft/
+.config/menus/
+.config/openttd/
+.config/pavucontrol.ini
+.config/pdfcraft/
+.config/pnpm/
+.config/pokemmo/
+.config/psi+/
+.config/soundcraft/
+.config/topgrade.d/
+.config/unity3d/
+.config/uv/
+.config/wordcraft/
+.config/xfce4/
+
+# News feeds and personal subscriptions (never publish reading lists)
+.config/newsboat/urls
+.config/newsraft/feeds
+.config/qutebrowser/
+
+# Mail / password-driven clients (never track credentials)
+.config/neomutt/
+.config/mutt/
+.config/msmtp/
+.authinfo
+.mailcap
+
 # Runtime state within tracked dirs
 .config/yt-x/recent.json
 .config/yt-x/yt-x.conf
 
 .local/bin/error.log
 *.log
+
+# Authentication, secrets, and runtime state (never track)
+.ssh/
+.gnupg/
+.config/pulse/
+.pulse-cookie
+**/*pulse-cookie*
+**/SingletonCookie
+**/SingletonLock
+**/SingletonSocket
+**/Cookies
+**/Cookies-journal
+**/cookies.sqlite
+**/cookies.sqlite-wal
+**/cookies.sqlite-shm
+**/Login Data
+**/Login Data-journal
+**/logins.json
+**/key4.db
+**/cert9.db
+**/secrets.cfg
+*.kdbx
+*.pem
+*.key
+*.p12
+*.pfx
+.netrc
+.pypirc
+.npmrc
+*_history
+.*history
+.bash_history
+.zsh_history
+.python_history
+.lesshst
+.wget-hsts
+.config/*/Crash Reports/
+.config/*/logs/
